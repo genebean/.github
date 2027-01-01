@@ -22,6 +22,9 @@
 #       secrets:
 #         token: ${{ secrets.CI_FLAKE_UPDATES }}
 #         nix_access_token: ${{ secrets.CI_PRIVATE_FLAKE_READ }}
+#
+# Private inputs on a self-hosted git server (git+https://git.example.com/...):
+# also pass `private-git-host: git.example.com` under `with:`.
 
 on:
   workflow_call:
@@ -36,12 +39,22 @@ on:
         required: false
         default: ''
         type: string
+      private-git-host:
+        description: >-
+          Host of a self-hosted git server (e.g. Forgejo/Gitea) serving private
+          git+https flake inputs. When set, nix_access_token is sent only to
+          https://<host>/ as an "Authorization: token" header via git config,
+          instead of being written to nix.conf as a github.com access token.
+          Empty = keep the github.com access-tokens behaviour.
+        required: false
+        default: ''
+        type: string
     secrets:
       token:
         description: 'PAT with contents and pull-request write access for PR creation'
         required: true
       nix_access_token:
-        description: 'Optional read token for private GitHub flake inputs'
+        description: 'Optional read token for private flake inputs (GitHub, or the host in private-git-host)'
         required: false
 
 jobs:
@@ -56,11 +69,33 @@ jobs:
 
       # Keep the read token out of the environment of earlier third-party
       # actions. Nix reads this per-user configuration when updating inputs.
+      #
+      # Two shapes, depending on where the private input lives:
+      # - private-git-host set: Nix's `access-tokens` setting is only read by
+      #   the github/gitlab/sourcehut fetchers, never for git+https inputs.
+      #   Those are fetched by running the real `git` binary (`git ls-remote`,
+      #   `git fetch`), so git's own per-URL config is what authenticates
+      #   them. The header is scoped to that one host, so github.com fetches
+      #   and the PR push below never see this token.
+      # - private-git-host empty: the original behaviour, a github.com
+      #   access token for private `github:` inputs.
       - name: Configure private flake authentication
         env:
           NIX_ACCESS_TOKEN: ${{ secrets.nix_access_token }}
+          PRIVATE_GIT_HOST: ${{ inputs.private-git-host }}
         run: |
           if [[ -z "$NIX_ACCESS_TOKEN" ]]; then
+            exit 0
+          fi
+
+          if [[ -n "$PRIVATE_GIT_HOST" ]]; then
+            # A bare hostname only - this ends up inside a git config key.
+            if [[ ! "$PRIVATE_GIT_HOST" =~ ^[A-Za-z0-9.-]+$ ]]; then
+              echo "::error::private-git-host must be a bare hostname"
+              exit 1
+            fi
+            git config --global "http.https://${PRIVATE_GIT_HOST}/.extraHeader" \
+              "Authorization: token ${NIX_ACCESS_TOKEN}"
             exit 0
           fi
 
